@@ -72,8 +72,9 @@ For the CUDA selective scan extension, add `MAMBA_KEEP_CUDA_BUILD=TRUE`; add
 [uv](https://docs.astral.sh/uv/) is a fast Python package manager that can be used as an alternative to pip.
 
 ``` sh
-# Create a virtual environment
-uv venv --python 3.12
+# Create and activate a virtual environment (requires Python >= 3.10)
+uv venv
+source .venv/bin/activate
 
 # Install PyTorch with CUDA (adjust cu128 to match your CUDA version)
 uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
