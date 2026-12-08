@@ -24,6 +24,7 @@ def rotary_qk_inference_kernel(
     DT,
     BIAS_Q,
     BIAS_K,
+    mimo_dim,
     nheads,
     headdim,
     stride_out_q,           # (batch, mimo_dim, nheads, headdim)
@@ -41,7 +42,7 @@ def rotary_qk_inference_kernel(
     CONJUGATE: tl.constexpr,
     HAS_BIAS_Q: tl.constexpr,
     HAS_BIAS_K: tl.constexpr,
-    MIMO_DIM: tl.constexpr,
+    BLOCK_MIMO: tl.constexpr,
     BLOCK_D: tl.constexpr, # headdim, no chunking
     ROTATE_PAIRWISE: tl.constexpr, # If true, rotate every pair of dimensions together. Otherwise, rotate the first half and second half separately (like in the original RoPE paper)
 ):
@@ -58,9 +59,10 @@ def rotary_qk_inference_kernel(
     OUT_K = OUT_K + pid_batch * stride_out_k[0] + pid_nheads * stride_out_k[2]
     OUT_ANGLE_STATE = OUT_ANGLE_STATE + pid_batch * stride_out_angle_state[0] + pid_nheads * stride_out_angle_state[1]  # FIX: [1]
 
-    rm = tl.arange(0, MIMO_DIM)
+    rm = tl.arange(0, BLOCK_MIMO)
     rd = tl.arange(0, BLOCK_D)
     rd_half = tl.arange(0, BLOCK_D // 2)
+    mask_m = rm[:, None] < mimo_dim
 
     # Load angle and compute cos/sin (same for both q and k)
     ANGLE_STATE = ANGLE_STATE + rd_half * stride_angle_state[2]  # (rotary_dim // 2)
@@ -85,68 +87,88 @@ def rotary_qk_inference_kernel(
     if CONJUGATE:
         sin = -sin
 
-    # Process Q tensor
-    Q = Q + (rm[:, None] * stride_q[1] + rd[None, :] * stride_q[3])
-    OUT_Q = OUT_Q + (rm[:, None] * stride_out_q[1] + rd[None, :] * stride_out_q[3])
-    mask = rd[None, :] < headdim
-    q = tl.load(Q, mask=mask, other=0.0).to(tl.float32)  # (mimo_dim, headdim)
-
-    # Add bias to Q if present
-    if HAS_BIAS_Q:
-        BIAS_Q = BIAS_Q + pid_nheads * stride_bias_q[1]                                                   
-        BIAS_Q = BIAS_Q + (rm[:, None] * stride_bias_q[0] + rd[None, :] * stride_bias_q[2])
-        bias_q = tl.load(BIAS_Q, mask=mask, other=0.0).to(tl.float32)
-        q = q + bias_q
-
     if ROTATE_PAIRWISE:
+        # Process Q tensor
+        Q_ptrs = Q + (rm[:, None] * stride_q[1] + rd[None, :] * stride_q[3])
+        OUT_Q_ptrs = OUT_Q + (rm[:, None] * stride_out_q[1] + rd[None, :] * stride_out_q[3])
+        mask = mask_m & (rd[None, :] < headdim)
+        q = tl.load(Q_ptrs, mask=mask, other=0.0).to(tl.float32)  # (BLOCK_MIMO, BLOCK_D)
+
+        # Add bias to Q if present
+        if HAS_BIAS_Q:
+            BIAS_Q_ptrs = BIAS_Q + pid_nheads * stride_bias_q[1] + (
+                rm[:, None] * stride_bias_q[0] + rd[None, :] * stride_bias_q[2]
+            )
+            bias_q = tl.load(BIAS_Q_ptrs, mask=mask, other=0.0).to(tl.float32)
+            q = q + bias_q
+
         # Apply rotary to Q
-        q0, q1 = tl.split(tl.reshape(q, [MIMO_DIM, BLOCK_D // 2, 2]))
+        q0, q1 = tl.split(tl.reshape(q, [BLOCK_MIMO, BLOCK_D // 2, 2]))
         qo0 = q0 * cos - q1 * sin
         qo1 = q0 * sin + q1 * cos
-        qo = tl.reshape(tl.join(qo0, qo1), [MIMO_DIM, BLOCK_D])
-        tl.store(OUT_Q, qo, mask=mask)
+        qo = tl.reshape(tl.join(qo0, qo1), [BLOCK_MIMO, BLOCK_D])
+        tl.store(OUT_Q_ptrs, qo, mask=mask)
+
+        # Process K tensor
+        K_ptrs = K + (rm[:, None] * stride_k[1] + rd[None, :] * stride_k[3])
+        OUT_K_ptrs = OUT_K + (rm[:, None] * stride_out_k[1] + rd[None, :] * stride_out_k[3])
+        k = tl.load(K_ptrs, mask=mask, other=0.0).to(tl.float32)
+
+        # Add bias to K if present
+        if HAS_BIAS_K:
+            BIAS_K_ptrs = BIAS_K + pid_nheads * stride_bias_k[1] + (
+                rm[:, None] * stride_bias_k[0] + rd[None, :] * stride_bias_k[2]
+            )
+            bias_k = tl.load(BIAS_K_ptrs, mask=mask, other=0.0).to(tl.float32)
+            k = k + bias_k
+
+        # Apply rotary to K
+        k0, k1 = tl.split(tl.reshape(k, [BLOCK_MIMO, BLOCK_D // 2, 2]))
+        ko0 = k0 * cos - k1 * sin
+        ko1 = k0 * sin + k1 * cos
+        ko = tl.reshape(tl.join(ko0, ko1), [BLOCK_MIMO, BLOCK_D])
+        tl.store(OUT_K_ptrs, ko, mask=mask)
     else:
-        # Apply rotary to Q
-        q_reshaped = tl.reshape(q, [MIMO_DIM, 2, BLOCK_D // 2])
-        q_permuted = tl.permute(q_reshaped, (0, 2, 1))  # (mimo_dim, block_d // 2, 2)
-        q0, q1 = tl.split(q_permuted)
+        # Halved rotary: split at headdim // 2 directly so non-power-of-2 headdim
+        # pairs lane i with lane i + headdim // 2 instead of i + BLOCK_D // 2.
+        half = headdim // 2
+        rd0 = rd_half[None, :]
+        rd1 = half + rd_half[None, :]
+        mask_half = mask_m & (rd0 < half)
+
+        # Process Q tensor
+        q0_ptrs = Q + (rm[:, None] * stride_q[1] + rd0 * stride_q[3])
+        q1_ptrs = Q + (rm[:, None] * stride_q[1] + rd1 * stride_q[3])
+        q0 = tl.load(q0_ptrs, mask=mask_half, other=0.0).to(tl.float32)
+        q1 = tl.load(q1_ptrs, mask=mask_half, other=0.0).to(tl.float32)
+
+        if HAS_BIAS_Q:
+            bias_q_base = BIAS_Q + pid_nheads * stride_bias_q[1] + rm[:, None] * stride_bias_q[0]
+            q0 = q0 + tl.load(bias_q_base + rd0 * stride_bias_q[2], mask=mask_half, other=0.0).to(tl.float32)
+            q1 = q1 + tl.load(bias_q_base + rd1 * stride_bias_q[2], mask=mask_half, other=0.0).to(tl.float32)
+
         qo0 = q0 * cos - q1 * sin
         qo1 = q0 * sin + q1 * cos
-        q_joined = tl.join(qo0, qo1)
-        q_final = tl.permute(q_joined, (0, 2, 1))  # (mimo_dim, 2, block_d // 2)
-        qo = tl.reshape(q_final, [MIMO_DIM, BLOCK_D])
-        tl.store(OUT_Q, qo, mask=mask)
+        out_q_base = OUT_Q + rm[:, None] * stride_out_q[1]
+        tl.store(out_q_base + rd0 * stride_out_q[3], qo0, mask=mask_half)
+        tl.store(out_q_base + rd1 * stride_out_q[3], qo1, mask=mask_half)
 
-    # Process K tensor
-    K = K + (rm[:, None] * stride_k[1] + rd[None, :] * stride_k[3])
-    OUT_K = OUT_K + (rm[:, None] * stride_out_k[1] + rd[None, :] * stride_out_k[3])
-    k = tl.load(K, mask=mask, other=0.0).to(tl.float32)
+        # Process K tensor
+        k0_ptrs = K + (rm[:, None] * stride_k[1] + rd0 * stride_k[3])
+        k1_ptrs = K + (rm[:, None] * stride_k[1] + rd1 * stride_k[3])
+        k0 = tl.load(k0_ptrs, mask=mask_half, other=0.0).to(tl.float32)
+        k1 = tl.load(k1_ptrs, mask=mask_half, other=0.0).to(tl.float32)
 
-    # Add bias to K if present
-    if HAS_BIAS_K:
-        BIAS_K = BIAS_K + pid_nheads * stride_bias_k[1]                                                 
-        BIAS_K = BIAS_K + (rm[:, None] * stride_bias_k[0] + rd[None, :] * stride_bias_k[2])
-        bias_k = tl.load(BIAS_K, mask=mask, other=0.0).to(tl.float32)
-        k = k + bias_k
+        if HAS_BIAS_K:
+            bias_k_base = BIAS_K + pid_nheads * stride_bias_k[1] + rm[:, None] * stride_bias_k[0]
+            k0 = k0 + tl.load(bias_k_base + rd0 * stride_bias_k[2], mask=mask_half, other=0.0).to(tl.float32)
+            k1 = k1 + tl.load(bias_k_base + rd1 * stride_bias_k[2], mask=mask_half, other=0.0).to(tl.float32)
 
-    if ROTATE_PAIRWISE:
-        # Apply rotary to K
-        k0, k1 = tl.split(tl.reshape(k, [MIMO_DIM, BLOCK_D // 2, 2]))
         ko0 = k0 * cos - k1 * sin
         ko1 = k0 * sin + k1 * cos
-        ko = tl.reshape(tl.join(ko0, ko1), [MIMO_DIM, BLOCK_D])
-        tl.store(OUT_K, ko, mask=mask)
-    else:
-        # Apply rotary to K
-        k_reshaped = tl.reshape(k, [MIMO_DIM, 2, BLOCK_D // 2])
-        k_permuted = tl.permute(k_reshaped, (0, 2, 1))  # (mimo_dim, block_d // 2, 2)
-        k0, k1 = tl.split(k_permuted)
-        ko0 = k0 * cos - k1 * sin
-        ko1 = k0 * sin + k1 * cos
-        k_joined = tl.join(ko0, ko1)
-        k_final = tl.permute(k_joined, (0, 2, 1))  # (mimo_dim, 2, block_d // 2)
-        ko = tl.reshape(k_final, [MIMO_DIM, BLOCK_D])
-        tl.store(OUT_K, ko, mask=mask)
+        out_k_base = OUT_K + rm[:, None] * stride_out_k[1]
+        tl.store(out_k_base + rd0 * stride_out_k[3], ko0, mask=mask_half)
+        tl.store(out_k_base + rd1 * stride_out_k[3], ko1, mask=mask_half)
 
 def apply_rotary_qk_inference_fwd(
     q: torch.Tensor,
@@ -212,6 +234,7 @@ def apply_rotary_qk_inference_fwd(
             dt,
             bias_q,
             bias_k,
+            mimo_dim,
             nheads,
             headdim,
             output_q.stride(),  # output strides tuples
@@ -228,7 +251,7 @@ def apply_rotary_qk_inference_fwd(
             conjugate,
             bias_q is not None,
             bias_k is not None,
-            MIMO_DIM=mimo_dim,
+            BLOCK_MIMO=triton.next_power_of_2(mimo_dim),
             BLOCK_D=triton.next_power_of_2(headdim),
             num_warps=8,  # important, 4 warps is slower if we compute qk_sum
             ROTATE_PAIRWISE=rotate_pairwise,
