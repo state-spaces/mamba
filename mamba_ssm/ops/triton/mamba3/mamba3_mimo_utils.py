@@ -587,7 +587,7 @@ def bwd_dtrap_ddt_triton(
     dtrap : tensor same shape and dtype as trap  (gradient w.r.t. trap_presigmoid)
     """
     B, H, S = dt.shape
-    nchunks = S // chunk_size
+    nchunks = triton.cdiv(S, chunk_size)
 
     ddt = torch.zeros_like(dt)
     dtrap = torch.zeros_like(trap)
