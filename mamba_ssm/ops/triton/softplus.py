@@ -6,9 +6,11 @@ TRITON3 = version.parse(triton.__version__) >= version.parse("3.0.0")
 
 
 if TRITON3:
+    from triton.language.extra import libdevice
+
     @triton.jit
     def softplus(dt):
-        return tl.math.log(tl.math.exp(dt) + 1)
+        return libdevice.log1p(libdevice.exp(dt))
 else:
     @triton.jit
     def softplus(dt):
