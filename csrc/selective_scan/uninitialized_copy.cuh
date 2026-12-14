@@ -33,10 +33,13 @@
     #include <cuda/std/type_traits>
 #else
     #include <hipcub/hipcub.hpp>
-    // Map ::cuda::std to the standard std namespace
+    // Map ::cuda::std to the standard std namespace, unless hipCUB already
+    // pulled in the real one from libhipcxx
+    #ifndef _HIPCUB_HAS_DEVICE_SYSTEM_STD
     namespace cuda {
         namespace std = ::std;
     }
+    #endif
 #endif
 
 
