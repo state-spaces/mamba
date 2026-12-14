@@ -1003,6 +1003,51 @@ def test_mamba3_siso_fwd_blackwell_regression(nheads_qk=4, has_Z=True, has_D=Tru
     )
 
 
+@pytest.mark.parametrize("headdim_v", [48, 80, 96])
+def test_mamba3_siso_bwd_dzdo_non_power_of_two_headdim_v(headdim_v):
+    """Verify mamba3_siso_bwd_kernel_dzdo masks against runtime headdim_v without OOB writes."""
+    import triton
+    from mamba_ssm.ops.triton.mamba3.mamba3_siso_bwd import (
+        compute_dzdo,
+        mamba3_siso_bwd_kernel_dzdo,
+    )
+
+    torch.manual_seed(0)
+    B, S, H = 2, 19, 4
+    n_elems = B * S * H * headdim_v
+    slab_dz = torch.full((n_elems + 64,), -77.0, dtype=torch.float32, device="cuda")
+    slab_ds = torch.full((n_elems + 64,), -77.0, dtype=torch.float32, device="cuda")
+    dz = slab_dz[:n_elems].view(B, S, H, headdim_v)
+    do_scaled = slab_ds[:n_elems].view(B, S, H, headdim_v)
+    do = torch.randn((B, S, H, headdim_v), dtype=torch.float32, device="cuda")
+    z = torch.randn((B, S, H, headdim_v), dtype=torch.float32, device="cuda")
+    o = torch.randn((B, S, H, headdim_v), dtype=torch.float32, device="cuda")
+
+    headdim_v_pow2 = triton.next_power_of_2(headdim_v)
+    mamba3_siso_bwd_kernel_dzdo.fn[(1, H, B)](
+        do, z, o, dz, do_scaled,
+        do.stride(0), do.stride(1), do.stride(2), do.stride(3),
+        z.stride(0), z.stride(1), z.stride(2), z.stride(3),
+        o.stride(0), o.stride(1), o.stride(2), o.stride(3),
+        dz.stride(0), dz.stride(1), dz.stride(2), dz.stride(3),
+        do_scaled.stride(0), do_scaled.stride(1), do_scaled.stride(2), do_scaled.stride(3),
+        S, headdim_v, CHUNK_SIZE=32, HEADDIM_V=headdim_v_pow2,
+    )
+    assert torch.all(slab_dz[n_elems:] == -77.0), "Dz wrote out-of-bounds past headdim_v"
+    assert torch.all(slab_ds[n_elems:] == -77.0), "DO_scaled wrote out-of-bounds past headdim_v"
+
+    # Check exact numerical match against PyTorch autograd through compute_dzdo as well.
+    sig_z = torch.sigmoid(z)
+    ref_dz = do * o * sig_z * (1.0 + z * (1.0 - sig_z))
+    ref_do_scaled = do * z * sig_z
+    torch.testing.assert_close(dz, ref_dz, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(do_scaled, ref_do_scaled, atol=1e-5, rtol=1e-5)
+
+    got_dz, got_do_scaled = compute_dzdo(do, z, o, chunk_size=32)
+    torch.testing.assert_close(got_dz, ref_dz, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got_do_scaled, ref_do_scaled, atol=1e-5, rtol=1e-5)
+
+
 # Main function
 if __name__ == "__main__":
     print("Running Mamba-3 step reference vs forward reference test...")

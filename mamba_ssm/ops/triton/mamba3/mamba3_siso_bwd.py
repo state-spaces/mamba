@@ -76,7 +76,7 @@ def mamba3_siso_bwd_kernel_dzdo(
     chunk_start = pid_chunk * CHUNK_SIZE
     offs_seq = chunk_start + tl.arange(0, CHUNK_SIZE)
     offs_dim = tl.arange(0, HEADDIM_V)
-    mask = (offs_seq[:, None] < seqlen) & (offs_dim[None, :] < HEADDIM_V)
+    mask = (offs_seq[:, None] < seqlen) & (offs_dim[None, :] < headdim_v)
 
     # Load dO block: (CHUNK_SIZE, headdim_v)
     do_ptrs = DO + do_offset + offs_seq[:, None] * stride_do_seqlen + offs_dim[None, :] * stride_do_vdim
