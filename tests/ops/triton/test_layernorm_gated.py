@@ -101,3 +101,29 @@ def test_layer_norm_gated(d, dtype, wtype, has_bias, has_z, is_rms_norm, has_gro
     assert (weight.grad - weight_ref.grad).abs().max().item() <= 2 * (weight_pt.grad - weight_ref.grad).abs().max().item() + atol
     if has_bias:
         assert (bias.grad - bias_ref.grad).abs().max().item() <= 2 * (bias_pt.grad - bias_ref.grad).abs().max().item() + atol
+
+
+def test_layer_norm_gated_non_pow2_norm_after_gate():
+    """Verify masked z lanes are zero-filled when N < BLOCK_N and norm_before_gate=False."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    torch.manual_seed(0)
+    M, N = 16, 48  # N < BLOCK_N (64)
+    x = torch.randn((M, N), device="cuda", dtype=torch.float32)
+    z = torch.randn((M, N), device="cuda", dtype=torch.float32)
+    weight = torch.randn((N,), device="cuda", dtype=torch.float32)
+    bias = torch.randn((N,), device="cuda", dtype=torch.float32)
+
+    out = layernorm_fn(
+        x,
+        weight,
+        bias,
+        z=z,
+        eps=1e-5,
+        norm_before_gate=False,
+        is_rms_norm=False,
+    )
+    out_ref = F.layer_norm(x * F.silu(z), (N,), weight=weight, bias=bias, eps=1e-5)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, out_ref, atol=1e-5, rtol=1e-5)
+
