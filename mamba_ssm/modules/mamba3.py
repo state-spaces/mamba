@@ -15,6 +15,7 @@ except ImportError:
     mamba3_mimo_combined = None
 
 from mamba_ssm.ops.triton.mamba3.mamba3_siso_combined import mamba3_siso_combined
+from mamba_ssm.ops.triton.mamba3.mamba3_siso_step import mamba3_siso_step
 
 from mamba_ssm.ops.triton.mamba3.mamba3_mimo_rotary_step import apply_rotary_qk_inference_fwd
 
@@ -333,6 +334,67 @@ class Mamba3(nn.Module):
             nxt_k_state: (batch, R, nheads, d_state), where R = mimo_rank (R=1 if not MIMO)
             nxt_v_state: (batch, nheads, headdim)
         """
+        if mamba3_step_fn is None and not self.is_mimo:
+            squeezed = u.dim() == 3
+            if squeezed:
+                assert u.shape[1] == 1
+                u_step = u.squeeze(1)
+            else:
+                u_step = u
+
+            zxBCdt = self.in_proj(u_step)
+            z, x, B, C, dd_dt, dd_A, trap, angles = torch.split(
+                zxBCdt,
+                [
+                    self.d_inner,
+                    self.d_inner,
+                    self.d_state * self.num_bc_heads,
+                    self.d_state * self.num_bc_heads,
+                    self.nheads,
+                    self.nheads,
+                    self.nheads,
+                    self.num_rope_angles,
+                ],
+                dim=-1,
+            )
+            z = rearrange(z, "b (h p) -> b h p", p=self.headdim)
+            x = rearrange(x, "b (h p) -> b h p", p=self.headdim)
+            B = self.B_norm(rearrange(B, "b (g n) -> b g n", g=self.num_bc_heads))
+            C = self.C_norm(rearrange(C, "b (g n) -> b g n", g=self.num_bc_heads))
+
+            _A = -heavy_tail_activation(dd_A.to(torch.float32))
+            _A = torch.clamp(_A, max=-self.A_floor)
+            DT = F.softplus(dd_dt + self.dt_bias)
+            ADT = _A * DT
+            angles = angles.unsqueeze(-2).expand(-1, self.nheads, -1).to(torch.float32)
+
+            y, (out_angle, out_ssm, out_k, out_v) = mamba3_siso_step(
+                Q=C,
+                K=B,
+                V=x,
+                ADT=ADT,
+                DT=DT,
+                Trap=trap,
+                Q_bias=self.C_bias.squeeze(1),
+                K_bias=self.B_bias.squeeze(1),
+                Angles=angles,
+                D=self.D,
+                Z=z if not self.is_outproj_norm else None,
+                Input_States=(angle_state, ssm_state, k_state.squeeze(1), v_state),
+            )
+            angle_state.copy_(out_angle)
+            ssm_state.copy_(out_ssm)
+            k_state.copy_(out_k.unsqueeze(1))
+            v_state.copy_(out_v)
+
+            y_flat = rearrange(y, "b h p -> b (h p)")
+            if self.is_outproj_norm:
+                y_flat = self.norm(y_flat, rearrange(z, "b h p -> b (h p)"))
+            out = self.out_proj(y_flat.to(x.dtype))
+            if squeezed:
+                out = out.unsqueeze(1)
+            return out, angle_state, ssm_state, k_state, v_state
+
         assert mamba3_step_fn is not None, "Cute Mamba-3 step function is not available. Please ensure you installed the necessary dependencies, such as nvidia-cutlass-dsl and quack-kernels."
 
         # in_proj
