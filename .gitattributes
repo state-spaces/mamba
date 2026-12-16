@@ -1,0 +1,7 @@
+# Shell scripts and patch files must keep LF so they run/apply on Linux even
+# though the repo is developed on Windows with core.autocrlf=true.
+*.sh     -text
+*.patch  -text
+
+# Keep archives out of diff/merge machinery.
+*.tar.gz binary
