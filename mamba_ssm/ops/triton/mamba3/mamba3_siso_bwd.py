@@ -13,7 +13,7 @@ from einops import rearrange, repeat
 
 import triton
 import triton.language as tl
-from mamba_ssm.ops.triton.mamba3.utils import cos_approx, sin_approx, sigmoid_approx
+from mamba_ssm.ops.triton.mamba3.utils import cos_approx, prune_spilling_configs, sin_approx, sigmoid_approx
 
 # =============================================================================
 # dZ Kernel
@@ -198,7 +198,8 @@ def compute_dzdo(
         for w in [2, 4, 8]
         for r in [None, 128, 256]
     ],
-    key=["CHUNK_SIZE", "HEADDIM_QK", "HEADDIM_V", "IS_VARLEN"]
+    key=["CHUNK_SIZE", "HEADDIM_QK", "HEADDIM_V", "IS_VARLEN"],
+    prune_configs_by={"early_config_prune": prune_spilling_configs},
 )
 @triton.jit
 def mamba3_siso_bwd_kernel_dqkv(
@@ -816,7 +817,8 @@ def compute_dqkv(
         for w in [2, 4, 8]
         for r in [None, 128, 256]
     ],
-    key=["CHUNK_SIZE", "BLOCK_HEADDIM_QK", "HEADDIM_QK", "GQA_RATIO"]
+    key=["CHUNK_SIZE", "BLOCK_HEADDIM_QK", "HEADDIM_QK", "GQA_RATIO"],
+    prune_configs_by={"early_config_prune": prune_spilling_configs},
 )
 @triton.jit
 def mamba3_siso_bwd_kernel_rotary_bias_angles(

@@ -4,6 +4,7 @@ Mamba-3 Util Functions.
 Copyright (c) 2025, Dao AI Lab, Goombalab
 """
 
+import torch
 import triton
 import triton.language as tl
 
@@ -131,3 +132,15 @@ def silu(x):
     # return x_half * tanh_approx(x_half) + x_half
     # NOTE: We ended up using the built-in sigmoid for better performance, as the PTX approximation was not faster in this case.
     return x*tl.sigmoid(x)
+
+
+def prune_spilling_configs(configs, named_args, **kwargs):
+    """Drop the autotuning configs that spill registers in the Mamba-3 SISO kernels.
+
+    Launching a kernel that spills raises the CUDA stack limit, which reserves memory for the whole process (up to
+    several GB), even while autotuning. Blackwell keeps all the configs: num_warps=2 can be the only one that compiles.
+    """
+    major, _ = torch.cuda.get_device_capability(named_args["Q"].device)
+    if major in (10, 12):
+        return configs
+    return [config for config in configs if config.num_warps != 2 and config.maxnreg != 128]
