@@ -13,7 +13,7 @@ from einops import rearrange, repeat
 
 import triton
 import triton.language as tl
-from mamba_ssm.ops.triton.mamba3.utils import cos_approx, sin_approx, tanh_approx, silu, sigmoid_approx
+from mamba_ssm.ops.triton.mamba3.utils import cos_approx, prune_spilling_configs, sin_approx, tanh_approx, silu, sigmoid_approx
 
 
 def _prune_mamba3_siso_fwd_configs(configs, named_args, **kwargs):
@@ -23,12 +23,12 @@ def _prune_mamba3_siso_fwd_configs(configs, named_args, **kwargs):
     pipelining (num_stages > 1) silently corrupts the forward pass output of this
     recurrent kernel. This is a Triton codegen issue reproduced across Triton 3.5.1,
     3.6.0, and 3.7.0. Restrict to num_stages=1 on Blackwell to ensure correctness.
-    Non-Blackwell architectures (e.g., Hopper/SM90) retain the full autotune space.
+    Non-Blackwell architectures (e.g., Hopper/SM90) only drop the configs that spill registers.
     """
     major, _ = torch.cuda.get_device_capability(named_args["Q"].device)
     if major in (10, 12):
         return [config for config in configs if config.num_stages == 1]
-    return configs
+    return prune_spilling_configs(configs, named_args)
 
 
 @triton.autotune(

@@ -5,6 +5,7 @@ Copyright (c) 2025, Dao AI Lab, Goombalab
 """
 
 import copy
+import ctypes
 import math
 from typing import Optional, Tuple
 
@@ -939,6 +940,39 @@ def test_prune_mamba3_siso_fwd_configs(major, minor, expect_pruned):
         assert result_stages == {1, 2, 3}, (
             f"Expected full stage set for SM{major}{minor:02d}, got {result_stages}"
         )
+
+
+@pytest.mark.skipif(torch.version.cuda is None, reason="reads the stack limit through the CUDA driver API")
+def test_mamba3_siso_autotune_keeps_stack_limit(monkeypatch):
+    """A config that spills registers raises the CUDA per-thread stack limit, which is reserved for every resident
+    thread and never lowered (~6 GB on an H100). Autotuning launches every config, so none of them may spill.
+    """
+    from mamba_ssm import Mamba3
+    from mamba_ssm.ops.triton.mamba3 import mamba3_siso_bwd, mamba3_siso_fwd
+
+    major, _ = torch.cuda.get_device_capability()
+    if major in (10, 12):
+        pytest.skip("Blackwell keeps the configs that spill")
+
+    cuda = ctypes.CDLL("libcuda.so.1")
+    CU_LIMIT_STACK_SIZE = 0
+    for kernel in (
+        mamba3_siso_fwd.mamba3_siso_fwd_kernel,
+        mamba3_siso_bwd.mamba3_siso_bwd_kernel_dqkv,
+        mamba3_siso_bwd.mamba3_siso_bwd_kernel_rotary_bias_angles,
+    ):
+        monkeypatch.setattr(kernel, "cache", {})
+    model = Mamba3(d_model=256, device="cuda")
+    x = torch.randn(2, 512, 256, device="cuda")
+
+    torch.cuda.synchronize()
+    assert cuda.cuCtxSetLimit(CU_LIMIT_STACK_SIZE, ctypes.c_size_t(1024)) == 0
+    model(x).sum().backward()
+    torch.cuda.synchronize()
+
+    limit = ctypes.c_size_t()
+    assert cuda.cuCtxGetLimit(ctypes.byref(limit), CU_LIMIT_STACK_SIZE) == 0
+    assert limit.value == 1024
 
 
 # ==================================================================
