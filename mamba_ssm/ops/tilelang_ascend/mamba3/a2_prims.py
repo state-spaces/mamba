@@ -15,10 +15,12 @@ reductions.  None of that exists on the A2 backend:
 * cube (AIC) and vector (AIV) are **different cores**; a kernel's core type is
   inferred from the buffer scopes it touches, so one kernel body cannot freely
   mix matrix and elementwise work.
-* the vendor compiler segfaults in its auto-multibuffer pass on ordinary
-  multi-dot kernels, so ``PASS_CONFIGS`` below must disable it and pair it with
-  ``disable_hivm_auto_inject_sync`` -- both flags are load-bearing, dropping
-  either brings the crash back (``MIGRATION.md`` §4.2).
+* the port was developed against CANN 9.1.0's ``bishengir-compile`` 1.2.0, which
+  segfaulted in its auto-multibuffer pass on ordinary multi-dot kernels (issue
+  911; fixed by 2.0.0 in CANN 9.2.0), so ``PASS_CONFIGS`` below disables that
+  pass and pairs it with ``disable_hivm_auto_inject_sync``.  These settings are
+  retained as part of the validated baseline; relaxing them on the fixed compiler
+  has not been re-tested.
 
 Therefore the port keeps the *host-side* maths and the workspace layout of the
 GPU version and expresses each step as an explicit A2 kernel operating on global
@@ -44,34 +46,39 @@ import tilelang
 import tilelang.ascend910.language as T
 from tilelang.ascend910.language.gemm import gemm as a2_gemm
 
-#: Pass configuration required on A2.  ``enable_auto_multi_buffer`` makes
-#: ``bishengir-compile`` die with SIGSEGV as soon as a kernel contains more than
-#: one ``npuir_dot`` (or a small/odd-shaped tile), and the auto sync injection
-#: only pairs with that pass -- both flags are load-bearing.
+#: Pass configuration inherited from the CANN 9.1.0 port.  Under that 1.2.0
+#: compiler, ``enable_auto_multi_buffer`` made ``bishengir-compile`` die with
+#: SIGSEGV as soon as a kernel contained more than one ``npuir_dot`` (or a
+#: small/odd-shaped tile), and the auto sync injection only pairs with that
+#: pass.
 #:
 #: The underlying crash is a vendor bug, not a tile problem:
 #: ``HFusionToHIVM.cpp:1351`` calls ``getResult(0)`` on a buffer-semantics
 #: ``hivm.hir.mmadL1`` (which has zero SSA results), i.e. an out-of-bounds read,
 #: so a Release build only dies *sometimes* (an assertion build aborts 100%).
-#: A patched compiler is shipped in ``3rdparty/bishengir/``; its README says how
-#: to point TileLang at it.
+#: It is reported as https://gitcode.com/Ascend/AscendNPU-IR/issues/911 and is
+#: fixed upstream (CANN 9.2.0's 2.0.0 is clean; CANN 9.1.0's 1.2.0 is not).
+#: The flags are kept because the validated kernels were built with them; they
+#: have not been re-tested for relaxation under the fixed compiler.
 PASS_CONFIGS = {
     "npuir.enable_auto_multi_buffer": False,
     "npuir.disable_hivm_auto_inject_sync": True,
 }
 
-#: Cube tile: validated on 910B3.  ``bishengir-compile`` SIGSEGVs as soon as one
-#: kernel contains more than a single ``npuir_dot``, so ``BK`` is the *whole* K
-#: depth of a dot and K is walked by launching the kernel once per K tile
-#: (accumulating in GM with ``T.npuir_atomic_add``), never by looping dots inside
-#: one kernel.  ``BK = 128`` is the deepest single dot observed to work.
+#: Cube tile: validated on 910B3.  The CANN 9.1.0 ``bishengir-compile``
+#: SIGSEGVed as soon as one kernel contained more than a single ``npuir_dot``, so
+#: ``BK`` is the *whole* K depth of a dot and K is walked by launching the kernel
+#: once per K tile (the partials are summed on the host by :func:`run_gemm`),
+#: never by looping dots inside one kernel.  ``BK = 128`` is the deepest single
+#: dot observed to work.  This one-dot layout is retained from the validated port;
+#: it has not been re-tested under the fixed 9.2.0 compiler.
 #:
 #: The compiled kernel declares **tile-sized** buffers (``bm x bk``, ``bn x bk``,
 #: ``bm x bn``): declaring the full padded operand (``Mp x K``) and copying the
-#: tile with an offset instead makes ``bishengir-compile`` die with SIGSEGV as
-#: soon as the declared extent -- or a tile offset -- reaches 128, which is what
-#: used to cap ``F = chunk_size * rank`` at 128.  ``run_gemm`` therefore slices
-#: the operands on the host; see ``tools/A2_mamba3_mimo_accuracy_report.md`` §11.1.
+#: tile with an offset made the CANN 9.1.0 ``bishengir-compile`` die with SIGSEGV
+#: as soon as the declared extent -- or a tile offset -- reached 128, which is
+#: what used to cap ``F = chunk_size * rank`` at 128.  ``run_gemm`` therefore
+#: slices the operands on the host.
 BM = 128
 BN = 64
 BK = 128
@@ -104,13 +111,12 @@ def _k_chunk(dtype: str, transpose_b: bool = True) -> int:
 def compile_kernel(fn, out_idx=-1, retries=None):
     """Compile an A2 prim_func with the mandatory pass configuration.
 
-    ``bishengir-compile`` segfaults intermittently on *identical* input: the same
-    tile kernel compiles cleanly on one attempt and dies with ``Return code:
-    -11`` on the next.  The cause is deterministic (see ``PASS_CONFIGS``) but a
-    Release build only crashes *sometimes*, so retrying is a weak mitigation --
-    the reliable path is a warm ``~/.tilelang/cache`` or the patched compiler in
-    ``3rdparty/bishengir/``.  ``A2_COMPILE_RETRIES`` (default 4) bounds the
-    attempts; 1 makes it fail fast.
+    CANN 9.1.0's ``bishengir-compile`` 1.2.0 segfaulted intermittently on
+    *identical* input: the same tile kernel compiled cleanly on one attempt and
+    died with ``Return code: -11`` on the next.  The cause is deterministic (see
+    ``PASS_CONFIGS``) but that Release build only crashed *sometimes*; CANN
+    9.2.0's 2.0.0 fixes the underlying bug.  ``A2_COMPILE_RETRIES`` (default 4)
+    is kept as a safety net and bounds the attempts; 1 makes it fail fast.
     """
 
     if retries is None:
@@ -143,11 +149,11 @@ def _pad_to(n: int, m: int) -> int:
 def _dot_tile(transpose_b):
     """Build a one-dot kernel factory: one BM x BN tile from one K chunk.
 
-    ``bishengir-compile`` crashes on any kernel with two ``npuir_dot`` ops, so a
-    single compiled kernel does exactly one dot and the caller walks the M/N/K
-    tile grid by launching it (see :func:`run_gemm`).  ``kk > 0`` accumulates
-    into ``C`` with a device atomic add, which keeps split-K in the kernel
-    instead of in host code.
+    CANN 9.1.0's ``bishengir-compile`` crashed on any kernel with two
+    ``npuir_dot`` ops (issue 911), so a single compiled kernel does exactly one
+    dot and the caller walks the M/N/K tile grid by launching it (see
+    :func:`run_gemm`).  This one-dot layout is retained from the validated port;
+    it has not been re-factored for the fixed 9.2.0 compiler.
     """
 
     def build(M, N, K, im=0, jn=0, kk=0, bm=None, bn=None,
@@ -216,10 +222,9 @@ def run_gemm(a, b, M, N, K, transpose_b=True, dtype=None, bm=None, bn=None):
     Every tile is launched with **tile-sized** operands, so exactly one kernel is
     compiled per ``(bm, bn, kdep, dtype)`` no matter how large ``M``/``N`` are: the
     tile is sliced out on the host.  Declaring the full padded operand instead and
-    copying the tile with an offset makes ``ConvertHFusionToHIVM`` in
-    ``bishengir-compile`` segfault at a high rate once an extent reaches 128
-    (measured 5/6 .. 9/10, and the retry loop below only sometimes rescues it);
-    see ``tools/A2_mamba3_mimo_accuracy_report.md`` §11.1.
+    copying the tile with an offset made the CANN 9.1.0 ``bishengir-compile``
+    segfault at a high rate once an extent reached 128 (measured 5/6 .. 9/10);
+    this structure is kept from the validated port.
 
     ``dtype`` is only an *assertion* about the operands' type, never a request to
     compile at some other type: the kernel reads the raw buffers, so a mismatch is
@@ -252,8 +257,9 @@ def run_gemm(a, b, M, N, K, transpose_b=True, dtype=None, bm=None, bn=None):
     Mp, Np = _pad_to(M, bm), _pad_to(N, bn)
     kdep = min(K, _k_chunk(dtype, transpose_b))
     if dtype in ("bfloat16", "bf16"):
-        # A 16-deep bf16 dot still segfaults in ConvertHFusionToHIVM (fp16 at the
-        # same depth is fine).  Zero-padding K up to 32 is numerically free.
+        # With the CANN 9.1.0 compiler a 16-deep bf16 dot still segfaulted in
+        # ConvertHFusionToHIVM (fp16 at the same depth was fine).  Zero-padding K
+        # up to 32 is numerically free, so keep it.
         kdep = max(kdep, 32)
     n_kt = _pad_to(K, kdep) // kdep
     # The single-dot kernels always read and write a whole tile, so the operands

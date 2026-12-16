@@ -10,11 +10,15 @@ Neither ships with `torch_npu`, and neither works from a plain `pip install` on 
 
 | Package | What it compiles | Needed for | Version validated here |
 |---|---|---|---|
-| `triton-ascend` | every Triton kernel of this path (`angle_dt*`, `mamba3_siso_fwd`, the `compute_*` / `angle_dt_bwd` chain, the rotary step) | always | `3.6.0+dev20260921` -- it must match the Triton your `torch` pairs with (`torch 2.12` <-> `triton 3.6`) |
+| `triton-ascend` | every Triton kernel of this path (`angle_dt*`, `mamba3_siso_fwd`, the `compute_*` / `angle_dt_bwd` chain, the rotary step) | always | `3.6.0+dev20261216` -- it must match the Triton your `torch` pairs with (`torch 2.12` <-> `triton 3.6`) |
 | `tilelang-mlir-ascend` (imports as `tilelang`) | the MIMO forward `mamba3_mimo` | **not** this path -- `mamba_ssm.ops.backend` only reaches it for `is_mimo=True`, and `MAMBA3_DISABLE_TILELANG=1` disables that route outright (set it to keep a SISO-only run from importing this package at all); see `USAGE_mamba3_mimo_npu.md` | `0.1.15+cuda.git0b31c2f4`, i.e. branch `v0.1.15` @ `0b31c2f4`, built with `USE_ASCEND910=ON` |
 
-Validated combination: 910B3, CANN 9.1.0, Python 3.12, `torch 2.12.0+cpu`, `torch_npu 2.12.0.post2`,
-`triton-ascend 3.6.0+dev20260921`, `tilelang 0.1.15+cuda.git0b31c2f4`.
+Validated combination: 910B3, CANN 9.2.0, Python 3.12.15, `torch 2.12.0+cpu`, `torch_npu 2.12.0.post2`,
+`triton-ascend 3.6.0+dev20261216`, `tilelang 0.1.15+cuda.git0b31c2f4`.
+
+CANN 9.2.0's stock `bishengir-compile 2.0.0` contains the upstream fix for
+[issue 911](https://gitcode.com/Ascend/AscendNPU-IR/issues/911); CANN 9.1.0's
+`bishengir-compile 1.2.0` is the broken one and is not supported by this tree.
 
 ### 0.1 `triton-ascend`
 
@@ -30,12 +34,12 @@ The file name encodes everything needed:
 * `cp312` is the interpreter (`cp310`..`cp314` are published), `aarch64` / `x86_64` the arch
   (`aarch64` on 910B3 hosts).
 * `+dev<YYYYMMDD>` is just the nightly build date; take a recent one. This document was measured with
-  `3.6.0+dev20260921` (cp312, aarch64).
+  `3.6.0+dev20261216` (cp312, aarch64).
 * The newest builds carry `manylinux_2_34`: they need glibc >= 2.34. Older ones are `manylinux_2_28`.
 
 ```bash
 # install the URL you picked from the page above, e.g.
-pip install https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/triton_ascend-3.6.0+dev20260921-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_34_aarch64.whl
+pip install https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/triton_ascend-3.6.0+dev20261216-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_34_aarch64.whl
 
 # or let pip resolve from that repo
 pip install triton-ascend --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/
@@ -67,8 +71,8 @@ A wheel built without `USE_ASCEND910=ON` -- e.g. the default PyPI `tilelang` -- 
 backend at all. That backend is a build-time switch
 (`-DUSE_ASCEND910=ON`) that hard-requires a BishengIR = AscendNPU-IR **install tree**:
 `bin/bishengir-{compile,opt}`, `include/mlir/IR/BuiltinOps.h`, `lib/*.a` (see
-`src/ascend910/CMakeLists.txt`). CANN 9.1.0 ships bishengir binaries and bitcode only, so that tree
-has to be built first.
+`src/ascend910/CMakeLists.txt`). CANN 9.2.0 ships bishengir binaries and bitcode only (no headers
+or static libs), so that tree has to be built first.
 
 **Source.** `https://github.com/tile-ai/tilelang-mlir-ascend/tree/v0.1.15` -- branch `v0.1.15`, HEAD
 `0b31c2f4` (the exact commit the wheel we run was built from). Clone it, or download that branch as an
@@ -79,6 +83,18 @@ that carries the `ascend910` backend, which is why this one has to be built.
 `31f690369d1247fbd5529a3f88b758f7d470ae4f`: `v0.1.15` does not pin it at all, and the newer tags
 (`v1.1.0`, `v1.2.0`, master 2.0.0) dropped builder parameters that `src/ascend910` still passes
 (`FixpipeOp`'s `enable_nz2nd`), so they do not compile against this tilelang.
+
+On the CANN 9.2.0 container image, install the build prerequisites in the env before stage 1 (the
+image has Python 3.12.15, but its cmake is 3.22.1 and clang/ninja are absent):
+
+```bash
+apt install clang-15 lld-15 zlib1g-dev libzstd-dev libxml2-dev
+update-alternatives --install /usr/bin/clang   clang   /usr/bin/clang-15   100
+update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-15 100
+pip install cmake==3.29.6 ninja
+```
+
+Then:
 
 ```bash
 git clone https://github.com/Ascend/AscendNPU-IR.git      # or the gitcode mirror
@@ -96,6 +112,10 @@ Budget ~2.3 GB of source plus ~1.7 GB of build directory. Watch the install step
 `cmake --install` can silently leave whole header trees out, so check that `bin/bishengir-compile`,
 `include/mlir/IR/BuiltinOps.h`, `include/bishengir/Dialect/HIVM/IR/HIVMDMAOps.h.inc` (it must contain
 `enable_nz2nd`) and a non-empty `lib/*.a` are all present before moving on.
+
+`--apply-patches` here applies AscendNPU-IR's bundled LLVM/torch-mlir build patches; it is part of
+building the install tree that tilelang links against. It is not the issue-911 runtime compiler patch:
+that patch is gone because CANN 9.2.0's compiler already contains the fix.
 
 **Stage 2 -- the wheel.**
 
@@ -120,60 +140,12 @@ pip install dist/tilelang-0.1.15+cuda.git0b31c2f4-cp39-abi3-linux_aarch64.whl
 **Stage 3 -- which `bishengir-compile` runs.** This is *not* the tree built in stage 1: stage 1 is what
 links the wheel, this is the compiler binary tilelang spawns for every kernel at run time. Resolution
 order in `tilelang/ascend910/compiler.py`: `$TILELANG_NPU_COMPILER_PATH` (must be a **file**), then
-`$ASCEND_HOME_PATH/tools/bishengir/bin/bishengir-compile`, then `PATH`. The compiler that ships with
-CANN 9.1.0 crashes intermittently on A2 kernels with `Return code: -11` (SIGSEGV);
-`3rdparty/bishengir/` carries a patched build of the same 1.2.0 version (byte-identical objects for the
-kernels that do compile). Decide how to get it **before** installing anything -- the preflight check
-runs on the target machine, takes 30 s, and the tarball does not even have to be there yet:
+`$ASCEND_HOME_PATH/tools/bishengir/bin/bishengir-compile`, then `PATH`. Use CANN 9.2.0 or newer: its
+stock `bishengir-compile 2.0.0` contains the upstream fix for
+[issue 911](https://gitcode.com/Ascend/AscendNPU-IR/issues/911), and the acceptance and step suites
+pass with it; CANN 9.1.0's 1.2.0 still has the intermittent SIGSEGV and is not supported here.
+Leave `TILELANG_NPU_COMPILER_PATH` unset; no patched compiler package is needed.
 
-```bash
-bash 3rdparty/bishengir/check_target_abi.sh     # aarch64 / glibc >= 2.34 / GLIBCXX_3.4.30 / CANN
-```
-
-| Preflight result | Which way |
-|---|---|
-| `exit 0` (no `[FAIL]`) | **A** -- use the prebuilt package, ~5 min |
-| `exit 1` (any `[FAIL]`) | **B** -- build it on this machine, ~35 min; the prebuilt binary is linked against glibc 2.35, so an older glibc cannot be shimmed |
-
-**A. the prebuilt package.**
-
-```bash
-sha256sum 3rdparty/bishengir/bishengir-patched-1.2.0.tar.gz
-# e169b46c1687d0458fd4c4943f17c9fcc612033638d2ce9c16ec79f53ecf3a7e  <- the contract
-tar -xzf 3rdparty/bishengir/bishengir-patched-1.2.0.tar.gz -C /opt/
-export TILELANG_NPU_COMPILER_PATH=/opt/bishengir-patched-1.2.0/bin/tl-bishengir-compile
-bash 3rdparty/bishengir/verify_patched_bishengir.sh /opt/bishengir-patched-1.2.0
-```
-
-The package is self-locating (the wrapper derives its root from `readlink -f $0`), so it can be
-unpacked anywhere; `libstdc++` is bundled in its `lib/`.
-
-**B. build it on this machine.**
-
-```bash
-git clone --depth 1 --branch v1.2.0 --recurse-submodules --shallow-submodules \
-    https://gitcode.com/Ascend/AscendNPU-IR.git          # branch must be v1.2.0; ~2.3 GB with submodules
-bash 3rdparty/bishengir/build_patched_bishengir.sh \
-    --src AscendNPU-IR --out /opt/bishengir-patched --jobs $(nproc)
-export TILELANG_NPU_COMPILER_PATH=/opt/bishengir-patched/bin/tl-bishengir-compile
-bash 3rdparty/bishengir/verify_patched_bishengir.sh /opt/bishengir-patched
-```
-
-The script does preflight -> patch -> `build.sh` -> assemble `pkg/` -> acceptance check, and copies the
-14 device-side `.bc` files out of this machine's CANN (without them the compiler dies with
-`External hivmc run fails`); `--dry-run` stops after patching.
-
-Both branches end in the same acceptance check: the compiler reports its version, a real cube kernel
-compiles to an `.o` with `rc=0`, a minimal IR does not crash, and the effective
-`TILELANG_NPU_COMPILER_PATH` is printed. If the *stock* CANN compiler also passes the cube-kernel case,
-you are still on the stock compiler -- check where the variable points (`rc=139` is the stock failure).
-If neither branch fits the machine, leave the variable unset and accept that a kernel compile may fail
-and need a retry.
-
-Point it at the `tl-bishengir-compile` **wrapper** (not the bare binary), leave
-`TILELANG_NPU_OPT_PATH` unset, and put the `export` in your environment script rather than in the
-current shell. Rollback is `unset TILELANG_NPU_COMPILER_PATH`. Details and troubleshooting:
-`3rdparty/bishengir/README.md`.
 
 Finally check that the A2 backend is really inside the wheel -- this is the same probe the MIMO step
 suite uses to decide skip vs run:
@@ -349,6 +321,12 @@ never silently.
 
 **Inference.** Prefill + decode step PASS in bf16 (decode step through both the Ascend C `mamba3_decode_step` path and the previous Triton path; `tests/ops/triton/test_mamba3_siso_npu.py` is green); fp16/fp32 inference is not supported.
 
+**CANN 9.2.0 validation (2026-12-16).** All three SISO suites in section D pass on CANN 9.2.0 with its
+stock `bishengir-compile 2.0.0` (the first prints `[ALL PASSED]`; the second and third each report
+3 passed); so do the shared step suite (4/4) and the MIMO acceptance suite (33/33, `A2_STD_S=64`).
+The 831-comparison A100/CPU-reference study above remains the earlier CANN 9.1.0 measurement and was
+not re-generated.
+
 ## C. Building the `mamba3_decode_step` operator (Ascend C kernel-direct .so)
 
 The Ascend C path in section B needs the Python extension `libmamba3_decode_step_ops.so`, which wraps
@@ -359,7 +337,7 @@ shipped with the package**: build it once per machine and once per conda env.
 
 | Item | Requirement |
 |---|---|
-| CANN | `source /usr/local/Ascend/ascend-toolkit/set_env.sh` has been run and `ASCEND_HOME_PATH` is set (built and tested against CANN 9.1.0) |
+| CANN | `source /usr/local/Ascend/ascend-toolkit/set_env.sh` has been run and `ASCEND_HOME_PATH` is set (built and tested against CANN 9.2.0) |
 | Compiler | the `bisheng` / `ccec` binaries bundled with CANN (inside the toolkit; `set_env.sh` puts them on `PATH`, nothing else to install) |
 | cmake | >= 3.16 |
 | python | **the same env you run in**, with `torch` and `torch_npu` installed. The .so links against that env's libtorch, so a different env means a rebuild |
@@ -449,9 +427,9 @@ The error strings in the left column are quoted verbatim from the code, so they 
 ## D. Test suites shipped here
 
 Three suites cover the paths this document describes. Upstream has no counterpart for any of them:
-they are our own. The first two are runnable scripts (`python <file>`) that print a measured report
-and exit non-zero on failure; the third is a pytest module. All three need `torch_npu`,
-`triton-ascend` and, for the decode step, the built `libmamba3_decode_step_ops.so` (section C).
+they are our own. The first is both runnable as a script (`python <file>`) and a pytest module; the
+second and third are pytest modules. All three need `torch_npu`, `triton-ascend` and, for the decode
+step, the built `libmamba3_decode_step_ops.so` (section C).
 
 | File | What it checks |
 |---|---|
@@ -460,6 +438,13 @@ and exit non-zero on failure; the third is a pytest module. All three need `torc
 | `tests/ops/triton/test_mamba3_siso_e2e_npu.py` | Module level, **the only end-to-end suite for SISO**: a real `Mamba3` (`d_model=128`, `d_state=64`, `headdim=32`, `ngroups=2`, bf16) is deep-copied and one copy runs with `mamba3_siso_combined` swapped for the frozen fp32 `mamba3_siso_fwd_ref`, so `in_proj`, the B/C norms, `out_proj` and the ADT/DT/angle preprocessing cancel out and only the SISO kernel chain is measured -- the dtype contract between module and kernel (Q/K/V/Z cast to bf16 at the wrapper entry, `trap` kept fp32) is exactly what this catches. 3 cases: batched forward + backward at `B=2, S=128` (`out`, `du` and 8 parameter gradients, plus peak NPU memory), a larger forward at `B=1, S=512` (UB / memory pressure), and varlen (`cu_seqlens=[40, 64, 24]`). Gates on the upstream criterion -- p95 relative error over `|ref| >= 1e-2` at `rtol=1e-1`, with the globally normalised max for the per-channel scalars -- while the guide and CANN lines are printed for every tensor. |
 
 ```bash
+# the first suite (operator level: angle_dt, 64-step decode, combined fwd/bwd)
+PYTHONPATH=$PWD python tests/ops/triton/test_mamba3_siso_npu.py
+
+# the second suite (module level: prefill vs token-by-token decode; pytest only)
+ASCEND_RT_VISIBLE_DEVICES=0 \
+    python -m pytest -q -s -p no:cacheprovider tests/ops/triton/test_mamba3_siso_module_decode_npu.py
+
 # the third suite (pytest; ~30 s once the Triton kernels are cached, ~10 min on a cold cache)
 # MAMBA3_DISABLE_TILELANG=1 is optional here -- it only keeps this SISO run from importing the
 # MIMO TileLang package, which this path never executes.
