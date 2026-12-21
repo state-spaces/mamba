@@ -25,6 +25,19 @@ with an efficient hardware-aware design and implementation in the spirit of [Fla
 
 ## Installation
 
+Core requirements:
+- Linux
+- Python 3.10+
+- PyTorch 1.12+
+
+Additional requirements for CUDA `selective_scan_cuda` builds and GPU execution:
+- NVIDIA GPU
+- CUDA 11.6+
+
+For AMD cards, see additional prerequisites below.
+
+### Option A: pip
+
 Install PyTorch first. By default, `mamba-ssm` installs the core package without compiling the
 `selective_scan_cuda` extension and without downloading cached CUDA-enabled wheels.
 
@@ -54,16 +67,29 @@ install without `selective_scan_cuda`, run `pip install git+https://github.com/s
 For the CUDA selective scan extension, add `MAMBA_KEEP_CUDA_BUILD=TRUE`; add
 `MAMBA_FORCE_BUILD=TRUE` as well to force local CUDA compilation.
 
-Core requirements:
-- Linux
-- Python 3.10+
-- PyTorch 1.12+
+### Option B: uv
 
-Additional requirements for CUDA `selective_scan_cuda` builds and GPU execution:
-- NVIDIA GPU
-- CUDA 11.6+
+[uv](https://docs.astral.sh/uv/) is a fast Python package manager that can be used as an alternative to pip.
 
-For AMD cards, see additional prerequisites below.
+``` sh
+# Create and activate a virtual environment (requires Python >= 3.10)
+uv venv
+source .venv/bin/activate
+
+# Install PyTorch with CUDA (adjust cu128 to match your CUDA version)
+uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
+
+# Install build dependencies
+uv pip install packaging ninja wheel setuptools
+
+# Install mamba-ssm from source (for Mamba-3 support), compiling selective_scan_cuda locally
+MAMBA_FORCE_BUILD=TRUE MAMBA_KEEP_CUDA_BUILD=TRUE uv pip install -e . --no-build-isolation
+
+# [Option] Install causal-conv1d
+uv pip install causal-conv1d>=1.4.0
+```
+
+Note: `uv pip install` (not `uv add`) is used here because `setup.py` imports `torch` at build time, which requires `--no-build-isolation` and a pre-installed CUDA-enabled PyTorch.
 
 ## Usage
 
