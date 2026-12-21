@@ -82,8 +82,8 @@ uv pip install torch torchvision torchaudio --index-url https://download.pytorch
 # Install build dependencies
 uv pip install packaging ninja wheel setuptools
 
-# Install mamba-ssm from source (for Mamba-3 support)
-MAMBA_FORCE_BUILD=TRUE uv pip install -e . --no-build-isolation
+# Install mamba-ssm from source (for Mamba-3 support), compiling selective_scan_cuda locally
+MAMBA_FORCE_BUILD=TRUE MAMBA_KEEP_CUDA_BUILD=TRUE uv pip install -e . --no-build-isolation
 
 # [Option] Install causal-conv1d
 uv pip install causal-conv1d>=1.4.0
