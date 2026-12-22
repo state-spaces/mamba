@@ -259,8 +259,11 @@ class GenerationMixin:
         output_scores=False,
         **kwargs,
     ):
+        vocab_size = kwargs.pop("vocab_size", None)
+        if vocab_size is None:
+            vocab_size = getattr(getattr(self, "config", None), "vocab_size", None)
         output = decode(
-            input_ids, self, max_length, top_k=top_k, top_p=top_p, min_p = min_p, temperature=temperature, output_scores=output_scores, **kwargs
+            input_ids, self, max_length, top_k=top_k, top_p=top_p, min_p = min_p, temperature=temperature, output_scores=output_scores, vocab_size=vocab_size, **kwargs
         )
         if not output_scores:
             output.scores = None
