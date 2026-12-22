@@ -24,7 +24,7 @@ from mamba_ssm.ops.triton.layernorm_gated import layernorm_fn, rms_norm_ref
 @pytest.mark.parametrize('dtype', [torch.float16])
 # @pytest.mark.parametrize("wtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("wtype", [torch.float32])
-@pytest.mark.parametrize('d', [2048, 4096])
+@pytest.mark.parametrize('d', [2048, 4096, 1920])
 # @pytest.mark.parametrize('d', [4096])
 def test_layer_norm_gated(d, dtype, wtype, has_bias, has_z, is_rms_norm, has_group, norm_before_gate):
     if not has_z and not norm_before_gate:
