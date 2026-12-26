@@ -7,7 +7,14 @@ import pytest
 
 from einops import rearrange, repeat
 
-from mamba_ssm.ops.triton.layernorm_gated import layernorm_fn, rms_norm_ref
+from mamba_ssm.ops.triton.layernorm_gated import (
+    _layer_norm_bwd,
+    _layer_norm_bwd_kernel,
+    _layer_norm_fwd,
+    _layer_norm_fwd_1pass_kernel,
+    layernorm_fn,
+    rms_norm_ref,
+)
 
 
 @pytest.mark.parametrize("norm_before_gate", [True, False])
@@ -101,3 +108,125 @@ def test_layer_norm_gated(d, dtype, wtype, has_bias, has_z, is_rms_norm, has_gro
     assert (weight.grad - weight_ref.grad).abs().max().item() <= 2 * (weight_pt.grad - weight_ref.grad).abs().max().item() + atol
     if has_bias:
         assert (bias.grad - bias_ref.grad).abs().max().item() <= 2 * (bias_pt.grad - bias_ref.grad).abs().max().item() + atol
+
+
+@pytest.mark.parametrize("norm_before_gate", [False, True])
+@pytest.mark.parametrize("is_rms_norm", [False, True])
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("d,group_size", [(768, None), (1536, 192)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_layer_norm_gated_non_pow2_masked_loads(
+    d, group_size, dtype, has_bias, is_rms_norm, norm_before_gate
+):
+    """Regression test for #1111: non-power-of-2 group sizes (BLOCK_N > N) must
+    zero-fill masked tl.load lanes for z and w so padded lanes cannot poison
+    cross-lane mean/variance/c1/c2 reductions."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    device = "cuda"
+    eps = 1e-5
+    atol = 2e-2 if dtype == torch.float16 else 6e-2
+
+    torch.manual_seed(42)
+    m = 16
+    x = torch.randn(m, d, dtype=dtype, device=device, requires_grad=True)
+    z = torch.randn(m, d, dtype=dtype, device=device, requires_grad=True)
+    weight = torch.randn(d, dtype=torch.float32, device=device, requires_grad=True)
+    bias = (
+        torch.randn(d, dtype=torch.float32, device=device, requires_grad=True)
+        if has_bias
+        else None
+    )
+
+    out, mean, rstd = _layer_norm_fwd(
+        x.detach(),
+        weight.detach(),
+        bias.detach() if bias is not None else None,
+        eps,
+        z=z.detach(),
+        group_size=group_size,
+        norm_before_gate=norm_before_gate,
+        is_rms_norm=is_rms_norm,
+    )
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(rstd).all()
+    if mean is not None:
+        assert torch.isfinite(mean).all()
+
+    dy = torch.randn_like(out)
+    dx, dw, db, dz, out_recomp = _layer_norm_bwd(
+        dy,
+        x.detach(),
+        weight.detach(),
+        bias.detach() if bias is not None else None,
+        eps,
+        mean,
+        rstd,
+        z=z.detach(),
+        group_size=group_size,
+        norm_before_gate=norm_before_gate,
+        is_rms_norm=is_rms_norm,
+        recompute_output=True,
+    )
+    for tensor in (dx, dw, dz, out_recomp):
+        assert torch.isfinite(tensor).all()
+    if db is not None:
+        assert torch.isfinite(db).all()
+    torch.testing.assert_close(out_recomp, out, atol=atol, rtol=atol)
+
+    # Compare autograd forward + backward against full FP32 PyTorch reference.
+    y = layernorm_fn(
+        x,
+        weight,
+        bias,
+        z=z,
+        eps=eps,
+        group_size=group_size,
+        norm_before_gate=norm_before_gate,
+        is_rms_norm=is_rms_norm,
+    )
+    y.backward(dy)
+
+    x_ref = x.detach().float().requires_grad_(True)
+    z_ref = z.detach().float().requires_grad_(True)
+    w_ref = weight.detach().float().requires_grad_(True)
+    b_ref = bias.detach().float().requires_grad_(True) if bias is not None else None
+
+    gs = d if group_size is None else group_size
+    x_in = x_ref * F.silu(z_ref) if not norm_before_gate else x_ref
+    x_grp = rearrange(x_in, "... (g s) -> ... g s", s=gs)
+    if is_rms_norm:
+        x_norm = x_grp * torch.rsqrt(x_grp.square().mean(dim=-1, keepdim=True) + eps)
+    else:
+        x_norm = F.layer_norm(x_grp, (gs,), eps=eps)
+    y_ref = rearrange(x_norm, "... g s -> ... (g s)") * w_ref
+    if b_ref is not None:
+        y_ref = y_ref + b_ref
+    if norm_before_gate:
+        y_ref = y_ref * F.silu(z_ref)
+    y_ref.to(dtype).backward(dy)
+
+    torch.testing.assert_close(y.float(), y_ref, atol=atol, rtol=atol)
+    torch.testing.assert_close(x.grad.float(), x_ref.grad, atol=atol, rtol=atol)
+    torch.testing.assert_close(z.grad.float(), z_ref.grad, atol=atol, rtol=atol)
+    torch.testing.assert_close(weight.grad.float(), w_ref.grad, atol=5e-2, rtol=5e-2)
+    if bias is not None:
+        torch.testing.assert_close(bias.grad.float(), b_ref.grad, atol=5e-2, rtol=5e-2)
+
+    # Verify compiled TTIR carries an explicit `other` value on every masked load.
+    for wrapped in (_layer_norm_fwd_1pass_kernel, _layer_norm_bwd_kernel):
+        jit_fn = wrapped
+        while not hasattr(jit_fn, "cache") and hasattr(jit_fn, "fn"):
+            jit_fn = jit_fn.fn
+        if not hasattr(jit_fn, "cache"):
+            continue
+        for entries in jit_fn.cache.values():
+            kernels = entries.values() if isinstance(entries, dict) else [entries]
+            for kern in kernels:
+                ttir = kern.asm.get("ttir", "")
+                for line in ttir.splitlines():
+                    if "tt.load" in line and "," in line and "tensor<" in line:
+                        # Any masked vector load `tt.load %ptr, %mask, %other` has 3 operands before `:`
+                        operands = line.split("tt.load", 1)[1].split(":", 1)[0]
+                        if operands.count("%") >= 2:
+                            assert operands.count("%") >= 3, f"Unpadded masked tt.load: {line}"
