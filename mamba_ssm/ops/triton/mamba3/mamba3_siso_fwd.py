@@ -28,6 +28,9 @@ def _prune_mamba3_siso_fwd_configs(configs, named_args, **kwargs):
     3.6.0, and 3.7.0. Restrict to num_stages=1 on Blackwell to ensure correctness.
     Non-Blackwell architectures (e.g., Hopper/SM90) retain the full autotune space.
     """
+    # On ROCm the major version is the gfx one, so RDNA4 (gfx12xx) also matches 12. That is
+    # wanted: there num_stages=2 is slower than 1, and num_stages=3 does not fit in the
+    # registers but still takes minutes to compile before it is rejected.
     major, _ = torch.cuda.get_device_capability(named_args["Q"].device)
     if major in (10, 12):
         return [config for config in configs if config.num_stages == 1]
