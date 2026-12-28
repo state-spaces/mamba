@@ -42,7 +42,6 @@ def _maxnreg(value):
 # On HIP all values collapse to {} so only [None] is needed to avoid
 # generating duplicate configs that waste autotuning time.
 MAXNREG_VALUES = [None] if _IS_HIP else [None, 128, 256]
-MAXNREG_VALUES_SMALL = [None] if _IS_HIP else [None, 64, 128]
 
 
 # ---------------------------------------------------------------------------

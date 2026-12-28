@@ -15,7 +15,7 @@ import triton
 import triton.language as tl
 from mamba_ssm.ops.triton.mamba3.utils import (
     cos_approx, sin_approx, sigmoid_approx,
-    _maxnreg, MAXNREG_VALUES, MAXNREG_VALUES_SMALL,
+    _maxnreg, MAXNREG_VALUES,
 )
 
 # =============================================================================
@@ -29,11 +29,6 @@ from mamba_ssm.ops.triton.mamba3.utils import (
         for s in [1, 2, 3]
         for w in [2, 4, 8]
         for r in MAXNREG_VALUES
-    ] + [
-        # Smaller configs for GPUs with limited register files (e.g. AMD RDNA4).
-        triton.Config({"CHUNK_SIZE": cs}, num_stages=1, num_warps=1, **_maxnreg(r))
-        for cs in [16, 32]
-        for r in MAXNREG_VALUES_SMALL
     ],
     key=["HEADDIM_V"]
 )
@@ -205,10 +200,6 @@ def compute_dzdo(
         for s in [1, 2, 3]
         for w in [2, 4, 8]
         for r in MAXNREG_VALUES
-    ] + [
-        # Smaller configs for GPUs with limited register files (e.g. AMD RDNA4).
-        triton.Config({}, num_stages=1, num_warps=1, **_maxnreg(r))
-        for r in MAXNREG_VALUES_SMALL
     ],
     key=["CHUNK_SIZE", "HEADDIM_QK", "HEADDIM_V", "IS_VARLEN"]
 )
@@ -827,10 +818,6 @@ def compute_dqkv(
         for s in [1, 2, 3]
         for w in [2, 4, 8]
         for r in MAXNREG_VALUES
-    ] + [
-        # Smaller configs for GPUs with limited register files (e.g. AMD RDNA4).
-        triton.Config({}, num_stages=1, num_warps=1, **_maxnreg(r))
-        for r in MAXNREG_VALUES_SMALL
     ],
     key=["CHUNK_SIZE", "BLOCK_HEADDIM_QK", "HEADDIM_QK", "GQA_RATIO"]
 )
@@ -1439,11 +1426,6 @@ def apply_dk_state_post(
         for s in [1, 2, 3]
         for w in [2, 4, 8]
         for r in MAXNREG_VALUES
-    ] + [
-        # Smaller configs for GPUs with limited register files (e.g. AMD RDNA4).
-        triton.Config({"CHUNK_SIZE": cs}, num_stages=1, num_warps=1, **_maxnreg(r))
-        for cs in [32, 64]
-        for r in MAXNREG_VALUES_SMALL
     ],
     key=["HEADDIM_V", "HEADDIM_QK", "HAS_INPUT_STATE", "IS_VARLEN"]
 )
