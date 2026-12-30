@@ -242,7 +242,7 @@ def mamba3_siso_step(
     Angles: torch.Tensor,
     D: Optional[torch.Tensor] = None,
     Z: Optional[torch.Tensor] = None,
-    Input_States: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    Input_States: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ):
     """
     Mamba-3 step wrapper.
@@ -261,7 +261,7 @@ def mamba3_siso_step(
         D: Skip connection weight   (nheads,).
         Z: Gating tensor of shape   (batch, nheads, headdim_v).
             - Applies SiLU gating: out = out * silu(Z).
-        Input_States: Tuple of (Angle State SSM State, K state, V state)
+        Input_States: Tuple of (Angle State, SSM State, K state, V state). None starts from zero states.
             Angle state shape:      (batch, nheads, headdim_angles).
             SSM state shape:        (batch, nheads, headdim_v, headdim_qk).
             K state shape:          (batch, nheads, headdim_qk).
@@ -299,7 +299,13 @@ def mamba3_siso_step(
     if Z is not None:
         assert Z.shape == (batch, nheads, headdim_v), f"Z shape mismatch: expected {(batch, nheads, headdim_v)}, got {Z.shape}"
 
-    Input_Angle_State, Input_SSM_State, Input_K_State, Input_V_State = Input_States
+    if Input_States is None:
+        Input_Angle_State = torch.zeros((batch, nheads, headdim_angles), device=device, dtype=torch.float32)
+        Input_SSM_State = torch.zeros((batch, nheads, headdim_v, headdim_qk), device=device, dtype=torch.float32)
+        Input_K_State = torch.zeros((batch, nheads, headdim_qk), device=device, dtype=torch.float32)
+        Input_V_State = torch.zeros((batch, nheads, headdim_v), device=device, dtype=V.dtype)
+    else:
+        Input_Angle_State, Input_SSM_State, Input_K_State, Input_V_State = Input_States
     assert Input_Angle_State.shape == (batch, nheads, headdim_angles), f"Input_Angle_State shape mismatch: expected {(batch, nheads, headdim_angles)}, got {Input_Angle_State.shape}"
     assert Input_SSM_State.shape == (batch, nheads, headdim_v, headdim_qk), f"Input_SSM_State shape mismatch: expected {(batch, nheads, headdim_v, headdim_qk)}, got {Input_SSM_State.shape}"
     assert Input_K_State.shape == (batch, nheads, headdim_qk), f"Input_K_State shape mismatch: expected {(batch, nheads, headdim_qk)}, got {Input_K_State.shape}"
