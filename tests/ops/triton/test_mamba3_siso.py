@@ -551,6 +551,50 @@ def test_mamba3_siso_step(nheads_qk=4, has_Z=True, has_D=True):
     assert k_state_err < rtol, f"K state error {k_state_err} exceeds tolerance {rtol}"
     assert v_state_err < rtol, f"V state error {v_state_err} exceeds tolerance {rtol}"
 
+
+def test_mamba3_siso_step_without_input_states(nheads_qk=4, has_Z=True, has_D=True):
+    """Input_States=None (the default) starts the step kernel from zero states, like the reference."""
+    device = 'cuda'
+    rtol = 5e-2
+    dtype = torch.bfloat16
+    torch.random.manual_seed(0)
+
+    batch = 4
+    seqlen = 16
+    nheads = 8
+    headdim_qk = 64
+    headdim_v = 32
+
+    inputs = create_mamba3_siso_inputs(
+        batch, seqlen, nheads, nheads_qk, headdim_qk, headdim_v,
+        dtype, device, has_D=has_D, has_Z=has_Z, has_input_states=False,
+        requires_grad=False
+    )
+    Q_full, K_full, V_full, ADT_full, DT_full, Trap_full, Q_bias, K_bias, Angles_full, D, Z_full = inputs['Q'], inputs['K'], inputs['V'], inputs['ADT'], inputs['DT'], inputs['Trap'], inputs['Q_bias'], inputs['K_bias'], inputs['Angles'], inputs['D'], inputs['Z']
+
+    states = None
+    outputs_triton = []
+    for step in range(seqlen):
+        Z_step = Z_full[:, step, :, :].contiguous() if Z_full is not None else None
+        out_triton, states = mamba3_siso_step(
+            Q_full[:, step, :, :].contiguous(), K_full[:, step, :, :].contiguous(), V_full[:, step, :, :].contiguous(),
+            ADT_full[:, :, step].contiguous(), DT_full[:, :, step].contiguous(), Trap_full[:, :, step].contiguous(),
+            Q_bias, K_bias, Angles_full[:, step, :, :].contiguous(), D, Z_step, states
+        )
+        outputs_triton.append(out_triton)
+    outputs_triton = torch.stack(outputs_triton, dim=1)
+
+    outputs_ref, final_states_ref = mamba3_siso_step_ref(
+        Q_full, K_full, V_full, ADT_full, DT_full, Trap_full,
+        Q_bias, K_bias, Angles_full, D, Z_full, Input_States=None
+    )
+
+    out_rel_err = relative_error(outputs_triton, outputs_ref)
+    assert out_rel_err < rtol, f"Step output relative error {out_rel_err} exceeds tolerance {rtol}"
+    for name, state_triton, state_ref in zip(("Angle", "SSM", "K", "V"), states, final_states_ref):
+        state_err = relative_error(state_triton, state_ref)
+        assert state_err < rtol, f"{name} state error {state_err} exceeds tolerance {rtol}"
+
 # ================================================================== 
 # Triton Forward+Backward Batched Kernel Test
 # ================================================================== 
