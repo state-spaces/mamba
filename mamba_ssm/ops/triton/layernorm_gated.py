@@ -105,6 +105,71 @@ def _layer_norm_fwd_1pass_kernel(
     tl.store(Y + cols, y, mask=mask)
 
 
+@triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
+@triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
+@triton.jit
+def _layer_norm_fwd_1pass_multirow_kernel(
+    X,  # pointer to the input
+    Y,  # pointer to the output
+    W,  # pointer to the weights
+    B,  # pointer to the biases
+    Z,  # pointer to the other branch
+    Mean,  # pointer to the mean
+    Rstd,  # pointer to the 1/std
+    stride_x_row,  # how much to increase the pointer when moving by 1 row
+    stride_y_row,
+    stride_z_row,
+    M,  # number of rows in X
+    N,  # number of columns per group
+    eps,  # epsilon to avoid division by zero
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    HAS_Z: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+    IS_RMS_NORM: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1).to(tl.int64)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = rows < M
+    cols = tl.arange(0, BLOCK_N)
+    col_mask = cols < N
+    mask = row_mask[:, None] & col_mask[None, :]
+
+    x_ptrs = X + rows[:, None] * stride_x_row + group * N + cols[None, :]
+    y_ptrs = Y + rows[:, None] * stride_y_row + group * N + cols[None, :]
+    x = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.float32)
+
+    if HAS_Z and not NORM_BEFORE_GATE:
+        z_ptrs = Z + rows[:, None] * stride_z_row + group * N + cols[None, :]
+        z = tl.load(z_ptrs, mask=mask, other=0.0).to(tl.float32)
+        x *= z * tl.sigmoid(z)
+
+    if not IS_RMS_NORM:
+        mean = tl.sum(x, axis=1) / N
+        tl.store(Mean + group * M + rows, mean, mask=row_mask)
+        xbar = tl.where(mask, x - mean[:, None], 0.0)
+        var = tl.sum(xbar * xbar, axis=1) / N
+    else:
+        xbar = tl.where(mask, x, 0.0)
+        var = tl.sum(xbar * xbar, axis=1) / N
+
+    rstd = 1.0 / tl.sqrt(var + eps)
+    tl.store(Rstd + group * M + rows, rstd, mask=row_mask)
+
+    w = tl.load(W + group * N + cols, mask=col_mask, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        b = tl.load(B + group * N + cols, mask=col_mask, other=0.0).to(tl.float32)
+    x_hat = (x - mean[:, None]) * rstd[:, None] if not IS_RMS_NORM else x * rstd[:, None]
+    y = x_hat * w[None, :] + b[None, :] if HAS_BIAS else x_hat * w[None, :]
+    if HAS_Z and NORM_BEFORE_GATE:
+        z_ptrs = Z + rows[:, None] * stride_z_row + group * N + cols[None, :]
+        z = tl.load(z_ptrs, mask=mask, other=0.0).to(tl.float32)
+        y *= z * tl.sigmoid(z)
+    tl.store(y_ptrs, y, mask=mask)
+
+
 def _layer_norm_fwd(x, weight, bias, eps, z=None, out=None, group_size=None, norm_before_gate=True, is_rms_norm=False):
     M, N = x.shape
     if group_size is None:
@@ -133,17 +198,45 @@ def _layer_norm_fwd(x, weight, bias, eps, z=None, out=None, group_size=None, nor
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    # heuristics for number of warps
-    num_warps = min(max(BLOCK_N // 256, 1), 8)
-    grid = (M, ngroups)
-    with torch.cuda.device(x.device.index):
-        _layer_norm_fwd_1pass_kernel[grid](x, out, weight, bias, z, mean, rstd,
-                                           x.stride(0), out.stride(0), z.stride(0) if z is not None else 0,
-                                           M, group_size, eps,
-                                           BLOCK_N=BLOCK_N,
-                                           NORM_BEFORE_GATE=norm_before_gate,
-                                           IS_RMS_NORM=is_rms_norm,
-                                           num_warps=num_warps)
+    # Pack multiple rows of the same group per CTA for short groups when total
+    # CTA count stays large enough to saturate SMs; reuses W/B across rows and
+    # coalesces Mean/Rstd stores.
+    block_m = max(1, 1024 // BLOCK_N) if BLOCK_N <= 256 else 1
+    if block_m >= 2 and triton.cdiv(M, block_m) * ngroups >= 512:
+        grid = (triton.cdiv(M, block_m), ngroups)
+        with torch.cuda.device(x.device.index):
+            _layer_norm_fwd_1pass_multirow_kernel[grid](
+                x,
+                out,
+                weight,
+                bias,
+                z,
+                mean,
+                rstd,
+                x.stride(0),
+                out.stride(0),
+                z.stride(0) if z is not None else 0,
+                M,
+                group_size,
+                eps,
+                BLOCK_M=block_m,
+                BLOCK_N=BLOCK_N,
+                NORM_BEFORE_GATE=norm_before_gate,
+                IS_RMS_NORM=is_rms_norm,
+                num_warps=4,
+            )
+    else:
+        # heuristics for number of warps
+        num_warps = min(max(BLOCK_N // 256, 1), 8)
+        grid = (M, ngroups)
+        with torch.cuda.device(x.device.index):
+            _layer_norm_fwd_1pass_kernel[grid](x, out, weight, bias, z, mean, rstd,
+                                               x.stride(0), out.stride(0), z.stride(0) if z is not None else 0,
+                                               M, group_size, eps,
+                                               BLOCK_N=BLOCK_N,
+                                               NORM_BEFORE_GATE=norm_before_gate,
+                                               IS_RMS_NORM=is_rms_norm,
+                                               num_warps=num_warps)
     return out, mean, rstd
 
 

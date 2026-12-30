@@ -101,3 +101,52 @@ def test_layer_norm_gated(d, dtype, wtype, has_bias, has_z, is_rms_norm, has_gro
     assert (weight.grad - weight_ref.grad).abs().max().item() <= 2 * (weight_pt.grad - weight_ref.grad).abs().max().item() + atol
     if has_bias:
         assert (bias.grad - bias_ref.grad).abs().max().item() <= 2 * (bias_pt.grad - bias_ref.grad).abs().max().item() + atol
+
+
+@pytest.mark.parametrize("is_rms_norm", [False, True])
+@pytest.mark.parametrize("norm_before_gate", [False, True])
+@pytest.mark.parametrize("group_size", [64, 96, 128, 256])
+def test_layernorm_gated_multirow_pack(is_rms_norm, norm_before_gate, group_size):
+    device = "cuda"
+    dtype = torch.bfloat16
+    torch.manual_seed(0)
+    M = 1025
+    D = group_size * 16
+    x = torch.randn((M, D), device=device, dtype=dtype, requires_grad=True)
+    z = torch.randn((M, D), device=device, dtype=dtype, requires_grad=True)
+    w = torch.randn((D,), device=device, dtype=dtype, requires_grad=True)
+    b = None if is_rms_norm else torch.randn((D,), device=device, dtype=dtype, requires_grad=True)
+    dy = torch.randn((M, D), device=device, dtype=dtype)
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    z_ref = z.detach().clone().requires_grad_(True)
+    w_ref = w.detach().clone().requires_grad_(True)
+    b_ref = None if b is None else b.detach().clone().requires_grad_(True)
+
+    out = layernorm_fn(
+        x, w, b, z=z, eps=1e-5, group_size=group_size,
+        norm_before_gate=norm_before_gate, is_rms_norm=is_rms_norm,
+    )
+    out.backward(dy)
+
+    if is_rms_norm:
+        out_ref = rms_norm_ref(
+            x_ref, w_ref, b_ref, z=z_ref, eps=1e-5, group_size=group_size,
+            norm_before_gate=norm_before_gate,
+        )
+    else:
+        xf, zf = x_ref.float(), z_ref.float()
+        if not norm_before_gate:
+            xf = xf * torch.nn.functional.silu(zf)
+        xg = xf.view(M, -1, group_size)
+        mean = xg.mean(dim=-1, keepdim=True)
+        var = ((xg - mean) ** 2).mean(dim=-1, keepdim=True)
+        out_ref = ((xg - mean) * torch.rsqrt(var + 1e-5)).view(M, D) * w_ref.float() + b_ref.float()
+        if norm_before_gate:
+            out_ref = out_ref * torch.nn.functional.silu(zf)
+        out_ref = out_ref.to(dtype)
+    out_ref.backward(dy)
+
+    torch.testing.assert_close(out, out_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(x.grad, x_ref.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(z.grad, z_ref.grad, rtol=2e-2, atol=2e-2)
